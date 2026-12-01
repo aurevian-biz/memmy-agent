@@ -11,6 +11,10 @@ import {
   traceMetaFromMemory,
   tracePolicySimilarity
 } from "../../algorithm/plugin-algorithms.js";
+import {
+  type L2BucketSignature,
+  l2BucketSignature
+} from "../../algorithm/l2-signature.js";
 import type { MemmyConfig } from "../../config/index.js";
 import type { LlmClient } from "../../model/types.js";
 import type { EvolutionJobRecord } from "../../storage/repositories.js";
@@ -166,11 +170,10 @@ export class PolicyInductionEngine {
       return;
     }
     const at = this.deps.nowIso();
-    const sourceSignature = signatureFromTrace(sourceTrace);
     const sourceNamespaceId = this.deps.namespaceIdFromMemory(source);
     this.deps.repos.runtime.pruneCandidatePool(at);
     if (this.isTraceEligibleForL2(sourceTrace)) {
-      this.recordCandidatePoolTrace(sourceTrace, sourceSignature, at);
+      this.recordCandidatePoolTrace(sourceTrace, at);
     }
 
     const pendingCandidates = this.deps.repos.runtime.listPendingCandidatePool({
@@ -225,16 +228,18 @@ export class PolicyInductionEngine {
         }
       }
       const promptEvidenceTraces = [...byEpisode.values()];
+      const legacyKeys = uniq(bucket.map((trace) => signatureFromTrace(trace)));
       const matchingPolicy = this.findExistingPolicyForL2Bucket(signature, bucket);
       if (matchingPolicy) {
+        const signatureMatch = matchesBucketSignature(matchingPolicy.signature, signature, legacyKeys);
         for (const trace of bucket) {
           const similarity = tracePolicySimilarity(trace, matchingPolicy);
           this.deps.repos.runtime.insertTracePolicyLink({
             userId: source.userId,
             l1MemoryId: trace.id,
             l2MemoryId: matchingPolicy.id,
-            relation: matchingPolicy.signature === signature ? "matches_signature" : "similar_pattern",
-            strength: matchingPolicy.signature === signature ? 1 : similarity.score,
+            relation: signatureMatch ? "matches_signature" : "similar_pattern",
+            strength: signatureMatch ? 1 : similarity.score,
             createdAt: at
           });
         }
@@ -456,7 +461,8 @@ export class PolicyInductionEngine {
     if (!source) return;
     const trace = this.deps.traceMeta(source);
     if (!trace || !this.isTraceEligibleForL2(trace)) return;
-    const signature = signatureFromTrace(trace);
+    const bucket = l2BucketSignatureForTrace(trace);
+    const signature = bucket.key;
     const policies = this.deps.repos.memories
       .list({ memoryLayer: "L2", status: ["activated", "resolving"] }, 1000)
       .map((policyMemory) => policyMetaFromMemory(policyMemory))
@@ -475,11 +481,16 @@ export class PolicyInductionEngine {
     }
 
     const matchedPolicy = best.policy;
+    const signatureMatch = matchesBucketSignature(
+      matchedPolicy.signature,
+      signature,
+      bucket.legacyKey ? [bucket.legacyKey] : []
+    );
     this.deps.repos.runtime.insertTracePolicyLink({
       userId: source.userId,
       l1MemoryId: source.id,
       l2MemoryId: matchedPolicy.id,
-      relation: matchedPolicy.signature === signature ? "matches_signature" : "similar_pattern",
+      relation: signatureMatch ? "matches_signature" : "similar_pattern",
       strength: best.similarity.cosine,
       createdAt: at
     });
@@ -621,11 +632,12 @@ export class PolicyInductionEngine {
       .filter((policy): policy is PolicyMeta => Boolean(policy));
 
     let best: { policy: PolicyMeta; score: number } | null = null;
+    const legacyKeys = uniq(evidenceTraces.map((trace) => signatureFromTrace(trace)));
 
     for (const policy of policies) {
       const scores = evidenceTraces
         .map((trace) => {
-          if (policy.signature === signature) return 1;
+          if (matchesBucketSignature(policy.signature, signature, legacyKeys)) return 1;
           const similarity = tracePolicySimilarity(trace, policy);
           return similarity.score >= this.deps.config.algorithm.l2Induction.minSimilarity ? similarity.score : 0;
         })
@@ -794,16 +806,16 @@ export class PolicyInductionEngine {
 
   recordCandidatePoolTrace(
     trace: TraceMeta,
-    signature: string,
     at: string
   ): void {
-    const id = l2CandidateIdFor(signature, trace.id);
+    const bucket = l2BucketSignatureForTrace(trace);
+    const id = l2CandidateIdFor(bucket.key, trace.id);
     this.deps.repos.runtime.upsertCandidatePoolTrace({
       id,
       userId: trace.userId,
       sessionId: trace.sessionId,
       sourceMemoryId: trace.id,
-      candidateKey: signature,
+      candidateKey: bucket.key,
       candidateValue: trace.summary,
       score: trace.priority,
       evidence: {
@@ -811,7 +823,14 @@ export class PolicyInductionEngine {
         episodeId: trace.episodeId,
         value: trace.value,
         priority: trace.priority,
-        tags: trace.tags
+        tags: trace.tags,
+        // AURE-897: the new bucket dimension is topic+action; the legacy
+        // tool-triple signature rides along in the evidence JSON for one
+        // version cycle so both activation rates stay measurable without a
+        // schema change and without recomputing the 2,4xx historical rows.
+        topic: bucket.topic,
+        action: bucket.action,
+        legacyKey: bucket.legacyKey
       },
       createdAt: at,
       updatedAt: at,
@@ -858,6 +877,46 @@ export class PolicyInductionEngine {
     }
     return false;
   }
+}
+
+/**
+ * AURE-897: the candidate-pool dimension is `topic:<domain>|action:<verb>`.
+ * The L1 capture signature (`tag|tag|tool|errCode`) is still produced by the
+ * write path and still travels as `legacyKey`, so old and new buckets can be
+ * compared for one version cycle. Pure function of the stored trace — no LLM,
+ * no thresholds.
+ */
+export function l2BucketSignatureForTrace(trace: TraceMeta): L2BucketSignature {
+  return l2BucketSignature({
+    tags: trace.tags,
+    toolCalls: trace.toolCalls,
+    reflection: trace.reflection,
+    userText: trace.userText,
+    agentText: trace.agentText,
+    summary: trace.summary,
+    title: traceTitle(trace),
+    legacySignature: signatureFromTrace(trace)
+  });
+}
+
+/**
+ * A policy written before this change carries the legacy tool-triple signature;
+ * one written after carries the bucket key. During the coexistence cycle a
+ * policy is an exact match when *either* dimension matches the trace.
+ */
+function matchesBucketSignature(
+  policySignature: string,
+  bucketKey: string,
+  legacyKeys: readonly string[]
+): boolean {
+  if (policySignature === bucketKey) return true;
+  return legacyKeys.includes(policySignature);
+}
+
+function traceTitle(trace: TraceMeta): string | undefined {
+  const info = trace.memory?.info as Record<string, unknown> | undefined;
+  const title = info?.title;
+  return typeof title === "string" ? title : undefined;
 }
 
 export function updatePolicyStats(memory: MemoryRow, input: {

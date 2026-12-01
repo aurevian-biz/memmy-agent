@@ -1359,16 +1359,22 @@ export class MemoryRepository {
       const pattern = `%${escapeLikePattern(term)}%`;
       return termColumns[index]!.map(() => pattern);
     });
+    // Rank LIKE matches by how many query terms they actually contain. Ordering by
+    // `updated_at DESC` alone hands this channel's rank-0 score (1.0) to whichever row was
+    // touched last, which then dominates every other channel downstream regardless of topic.
+    const matchCount = clauses
+      .map((clause) => `(CASE WHEN ${clause} THEN 1 ELSE 0 END)`)
+      .join(" + ");
     const rows = this.db
       .prepare(
         `SELECT memories.id AS id
          FROM memories
          WHERE ${built.where}
            AND (${clauses.join(" OR ")})
-         ORDER BY memories.updated_at DESC, memories.id DESC
+         ORDER BY (${matchCount}) DESC, memories.updated_at DESC, memories.id DESC
          LIMIT ?`
       )
-      .all(...built.params, ...params, limit) as Array<{ id: string }>;
+      .all(...built.params, ...params, ...params, limit) as Array<{ id: string }>;
     return rows.map((row, index) => ({ id: row.id, score: 1 / (index + 1), channel }));
   }
 }
