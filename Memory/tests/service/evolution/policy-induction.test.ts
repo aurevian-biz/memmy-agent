@@ -1,7 +1,8 @@
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { DEFAULT_MEMMY_CONFIG, MemoryDb, type LlmClient } from "../../../src/index.js";
-import { l2CandidateIdFor } from "../../../src/algorithm/plugin-algorithms.js";
+import { l2CandidateIdFor, traceMetaFromMemory } from "../../../src/algorithm/plugin-algorithms.js";
+import { l2BucketSignatureForTrace } from "../../../src/service/evolution/policy-induction.js";
 import { Repositories } from "../../../src/storage/repositories.js";
 import {
   addPositiveFeedbackForTurn,
@@ -912,13 +913,25 @@ describe("MemoryService / evolution / policy induction", () => {
     expect(traceSignatureForTest(db, evidenceIds[1]!)).toBe(signature);
     const repos = new Repositories(db.db);
     const at = new Date().toISOString();
+    // AURE-897: the pool dimension is `topic:<domain>|action:<verb>`; seed the
+    // rows with the key the induction path will compute for these traces.
+    const bucketKeys = evidenceIds.map((id) => {
+      const memory = repos.memories.get(id);
+      if (!memory) throw new Error(`memory not found: ${id}`);
+      const trace = traceMetaFromMemory(memory);
+      if (!trace) throw new Error(`trace not found: ${id}`);
+      return l2BucketSignatureForTrace(trace).key;
+    });
+    expect(new Set(bucketKeys).size).toBe(1);
+    const bucketKey = bucketKeys[0]!;
+    expect(bucketKey).toMatch(/^topic:.+\|action:.+$/);
     for (const id of evidenceIds) {
       repos.runtime.upsertCandidatePoolTrace({
-        id: l2CandidateIdFor(signature, id),
+        id: l2CandidateIdFor(bucketKey, id),
         userId: "user-l2-support-subset",
         sessionId: session.sessionId,
         sourceMemoryId: id,
-        candidateKey: signature,
+        candidateKey: bucketKey,
         candidateValue: "pytest repeated failure bucket",
         score: 1,
         evidence: { traceId: id },

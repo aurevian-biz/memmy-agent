@@ -6,6 +6,7 @@ import type {
   RetrievalMode,
   ToolCallPayload
 } from "../types.js";
+import { parseTopicActionSignature } from "./l2-signature.js";
 import type { LlmClient } from "../model/types.js";
 import { MEMORY_SUMMARY_MAX_TOKENS, normalizeMemoryLanguage, type MemoryLanguage } from "../config/index.js";
 import { memoryVector } from "../storage/memory-vector-state.js";
@@ -4722,6 +4723,19 @@ function signatureComponents(signature: string): {
   tool: string;
   errCode: string;
 } {
+  // AURE-897: L2 buckets are now `topic:<domain>|action:<verb>`. Map the topic
+  // onto the primary component and the action onto the discriminating one, so
+  // "different topic AND different action" keeps hitting the hard gate instead
+  // of merging two unrelated lessons on cosine alone.
+  const bucket = parseTopicActionSignature(signature);
+  if (bucket) {
+    return {
+      primaryTag: bucket.topic,
+      secondaryTag: "_",
+      tool: "_",
+      errCode: bucket.action
+    };
+  }
   const parts = signature.split("|");
   return {
     primaryTag: parts[0] || "_",
@@ -5735,9 +5749,14 @@ function mmrCandidateScore(
   config: Required<RetrievalTuningConfig>
 ): number {
   if (selectedVectors.length === 0) return candidate.relevance;
-  const redundancy = candidate.vector
-    ? Math.max(...selectedVectors.map((vector) => cosine(candidate.vector, vector)))
-    : 0;
+  // Policies are de-duplicated upstream (one policy per bucket signature), and the local
+  // 384-d embedding puts even unrelated Chinese policies at cosine 0.6-0.83. Charging that
+  // as MMR "redundancy" subtracts ~0.22-0.25 from every policy but the first, so a distinct
+  // lesson never survives the recall floor. Keep the diversity term for traces/skills/world
+  // models, where near-duplicates really do repeat, and score policies on relevance alone.
+  const redundancy = !candidate.vector || candidate.memory.memoryLayer === "L2"
+    ? 0
+    : Math.max(...selectedVectors.map((vector) => cosine(candidate.vector, vector)));
   return config.mmrLambda * candidate.relevance - (1 - config.mmrLambda) * redundancy;
 }
 
